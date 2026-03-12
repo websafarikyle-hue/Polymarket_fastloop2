@@ -1,0 +1,12 @@
+{
+  "entry_threshold": 0.02,
+  "min_momentum_pct": 0.15,
+  "max_position": 0.8,
+  "signal_source": "binance",
+  "lookback_minutes": 5,
+  "min_time_remaining": 60,
+  "asset": "BTC",
+  "window": "5m",
+  "volume_confidence": false,
+  "daily_budget": 9999.0
+}
