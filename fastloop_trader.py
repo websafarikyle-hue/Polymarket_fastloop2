@@ -47,7 +47,7 @@ except ImportError:
 
 CONFIG_SCHEMA = {
     "entry_threshold": {"default": 0.05, "env": "SIMMER_SPRINT_ENTRY", "type": float,
-                        "help": "Min price divergence from 50¢ to trigger trade"},
+                        "help": "Minimum model confidence above market price"},
     "min_momentum_pct": {"default": 0.5, "env": "SIMMER_SPRINT_MOMENTUM", "type": float,
                          "help": "Min BTC % move in lookback window to trigger"},
     "max_position": {"default": 5.0, "env": "SIMMER_SPRINT_MAX_POSITION", "type": float,
@@ -66,6 +66,16 @@ CONFIG_SCHEMA = {
                           "help": "Weight signal by volume (higher volume = more confident)"},
     "daily_budget": {"default": 10.0, "env": "SIMMER_SPRINT_DAILY_BUDGET", "type": float,
                      "help": "Max total spend per UTC day"},
+    "edge_threshold": {"default": 0.01, "env": "SIMMER_SPRINT_EDGE_THRESHOLD", "type": float,
+                     "help": "Minimum net edge (after fees/spread/slippage) to trade"},
+    "slippage_buffer": {"default": 0.005, "env": "SIMMER_SPRINT_SLIPPAGE", "type": float,
+                     "help": "Extra execution buffer for slippage (price units)"},
+    "max_spread_cents": {"default": 10.0, "env": "SIMMER_SPRINT_MAX_SPREAD_CENTS", "type": float,
+                     "help": "Skip if spread (cents) exceeds this threshold"},
+    "min_depth_usd": {"default": 50.0, "env": "SIMMER_SPRINT_MIN_DEPTH", "type": float,
+                     "help": "Minimum top-of-book depth in USD to consider market liquid"},
+    "retry_attempts": {"default": 2, "env": "SIMMER_SPRINT_RETRY_ATTEMPTS", "type": int,
+                     "help": "Number of retries for failed order execution"},
 }
 
 TRADE_SOURCE = "sdk:fastloop"
@@ -114,6 +124,11 @@ else:
     MIN_TIME_REMAINING = max(30, _window_seconds.get(WINDOW, 300) // 10)
 VOLUME_CONFIDENCE = cfg["volume_confidence"]
 DAILY_BUDGET = cfg["daily_budget"]
+EDGE_THRESHOLD = cfg["edge_threshold"]
+SLIPPAGE_BUFFER = cfg["slippage_buffer"]
+MAX_SPREAD_CENTS = cfg["max_spread_cents"]
+MIN_DEPTH_USD = cfg["min_depth_usd"]
+RETRY_ATTEMPTS = cfg["retry_attempts"]
 
 # Polymarket crypto fee formula constants (from docs.polymarket.com/trading/fees)
 # fee = C × p × POLY_FEE_RATE × (p × (1-p))^POLY_FEE_EXPONENT
@@ -561,6 +576,89 @@ def get_momentum(asset="BTC", source="binance", lookback=5):
         return None
 
 
+def _get_event_log_path(skill_file):
+    from pathlib import Path
+    return Path(skill_file).parent / "traded_events.json"
+
+
+def _load_event_log(skill_file):
+    path = _get_event_log_path(skill_file)
+    if path.exists():
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except (json.JSONDecodeError, IOError):
+            pass
+    return {}
+
+
+def _save_event_log(skill_file, log_data):
+    path = _get_event_log_path(skill_file)
+    with open(path, "w") as f:
+        json.dump(log_data, f, indent=2)
+
+
+def _event_id(market):
+    opens = market.get("opens_at") or "na"
+    mid = market.get("market_id") or market.get("slug") or market.get("question", "unknown")
+    return f"{mid}|{opens}"
+
+
+def estimate_model_probability(market_yes_price, momentum, entry_threshold):
+    """Convert momentum signal into model-implied YES probability."""
+    signed = momentum["momentum_pct"] / 100.0
+    vol_boost = 1.0
+    if VOLUME_CONFIDENCE:
+        vol_boost = min(1.5, max(0.6, momentum["volume_ratio"]))
+    shift = max(-0.20, min(0.20, signed * 5.0 * vol_boost))
+    model_yes = max(0.01, min(0.99, market_yes_price + shift))
+    if abs(model_yes - market_yes_price) < entry_threshold:
+        return None
+    return model_yes
+
+
+def calc_trade_edge(model_yes_prob, market_yes_price):
+    if model_yes_prob > market_yes_price:
+        return "yes", model_yes_prob - market_yes_price
+    if model_yes_prob < market_yes_price:
+        return "no", market_yes_price - model_yes_prob
+    return None, 0.0
+
+
+def calculate_effective_fee_per_share(side, market_yes_price):
+    buy_price = market_yes_price if side == "yes" else (1 - market_yes_price)
+    effective_fee_rate = POLY_FEE_RATE * (buy_price * (1 - buy_price)) ** POLY_FEE_EXPONENT
+    return buy_price * effective_fee_rate, effective_fee_rate
+
+
+def execute_trade_with_retries(market_id, side, amount, attempts=1):
+    size = amount
+    last_result = None
+    for attempt in range(1, attempts + 1):
+        last_result = execute_trade(market_id, side, size)
+        if last_result and last_result.get("success"):
+            last_result["final_amount"] = size
+            return last_result
+        if attempt < attempts:
+            size = round(max(0.5, size * 0.7), 2)
+    return last_result
+
+
+def _is_market_still_tradeable(market):
+    now = datetime.now(timezone.utc)
+    end_time = market.get("end_time")
+    if not end_time:
+        return False
+    remaining = (end_time - now).total_seconds()
+    if remaining < MIN_TIME_REMAINING:
+        return False
+    if market.get("is_live_now") is False:
+        return False
+    return True
+
+
 # =============================================================================
 # Import & Trade
 # =============================================================================
@@ -681,13 +779,18 @@ def run_fast_market_strategy(dry_run=True, positions_only=False, show_config=Fal
     log(f"\n⚙️  Configuration:")
     log(f"  Asset:            {ASSET}")
     log(f"  Window:           {WINDOW}")
-    log(f"  Entry threshold:  {ENTRY_THRESHOLD} (min divergence from 50¢)")
+    log(f"  Entry threshold:  {ENTRY_THRESHOLD} (minimum model confidence)")
     log(f"  Min momentum:     {MIN_MOMENTUM_PCT}% (min price move)")
     log(f"  Max position:     ${MAX_POSITION_USD:.2f}")
     log(f"  Signal source:    {SIGNAL_SOURCE}")
     log(f"  Lookback:         {LOOKBACK_MINUTES} minutes")
     log(f"  Min time left:    {MIN_TIME_REMAINING}s")
     log(f"  Volume weighting: {'✓' if VOLUME_CONFIDENCE else '✗'}")
+    log(f"  Edge threshold:   {EDGE_THRESHOLD:.3f}")
+    log(f"  Slippage buffer:  {SLIPPAGE_BUFFER:.3f}")
+    log(f"  Max spread:       {MAX_SPREAD_CENTS:.1f}¢")
+    log(f"  Min depth:        ${MIN_DEPTH_USD:.0f}")
+    log(f"  Retry attempts:   {RETRY_ATTEMPTS}")
     daily_spend = _load_daily_spend(__file__)
     log(f"  Daily budget:     ${DAILY_BUDGET:.2f} (${daily_spend['spent']:.2f} spent today, {daily_spend['trades']} trades)")
 
@@ -784,6 +887,26 @@ def run_fast_market_strategy(dry_run=True, positions_only=False, show_config=Fal
     log(f"\n🎯 Selected: {best['question']}")
     log(f"  Expires in: {remaining:.0f}s")
 
+    # Step 4: Decision control scaffolding (used by early exits too)
+    skip_reasons = []
+
+    def _emit_skip_report(signals=1, attempted=0):
+        """Emit automaton JSON with skip_reason before early return."""
+        global _automaton_reported
+        if os.environ.get("AUTOMATON_MANAGED") and skip_reasons:
+            report = {"signals": signals, "trades_attempted": attempted, "trades_executed": 0,
+                      "skip_reason": ", ".join(dict.fromkeys(skip_reasons))}
+            print(json.dumps({"automaton": report}))
+            _automaton_reported = True
+
+    event_id = _event_id(best)
+    event_log = _load_event_log(__file__)
+    if event_id in event_log:
+        log(f"  ⏸️  Event already traded at {event_log[event_id]} — skip (event dedup)")
+        if not quiet:
+            print("📊 Summary: No trade (event already traded)")
+        return
+
     # Dedup: skip if we already hold a position on this market
     _mid = best.get("market_id") or ""
     _q = best.get("question", "").lower()
@@ -842,16 +965,6 @@ def run_fast_market_strategy(dry_run=True, positions_only=False, show_config=Fal
 
     momentum_pct = abs(momentum["momentum_pct"])
     direction = momentum["direction"]
-    skip_reasons = []
-
-    def _emit_skip_report(signals=1, attempted=0):
-        """Emit automaton JSON with skip_reason before early return."""
-        global _automaton_reported
-        if os.environ.get("AUTOMATON_MANAGED") and skip_reasons:
-            report = {"signals": signals, "trades_attempted": attempted, "trades_executed": 0,
-                      "skip_reason": ", ".join(dict.fromkeys(skip_reasons))}
-            print(json.dumps({"automaton": report}))
-            _automaton_reported = True
 
     # Check order book spread and depth
     # Use pre-fetched spread from Simmer API if available, otherwise fetch from CLOB
@@ -862,10 +975,10 @@ def run_fast_market_strategy(dry_run=True, positions_only=False, show_config=Fal
         mid_estimate = market_yes_price if market_yes_price > 0 else 0.5
         spread_pct = (pre_spread / 100.0) / mid_estimate
         log(f"  Spread: {pre_spread:.1f}¢ ({best.get('liquidity_tier', 'unknown')})")
-        if spread_pct > MAX_SPREAD_PCT:
-            log(f"  ⏸️  Spread {spread_pct:.1%} > 10% — illiquid, skip")
+        if pre_spread > MAX_SPREAD_CENTS:
+            log(f"  ⏸️  Spread {pre_spread:.1f}¢ > {MAX_SPREAD_CENTS:.1f}¢ — illiquid, skip")
             if not quiet:
-                print(f"📊 Summary: No trade (wide spread: {spread_pct:.1%})")
+                print(f"📊 Summary: No trade (wide spread: {pre_spread:.1f}¢)")
             skip_reasons.append("wide spread")
             _emit_skip_report()
             return
@@ -874,8 +987,15 @@ def run_fast_market_strategy(dry_run=True, positions_only=False, show_config=Fal
         if book:
             log(f"  Spread: {book['spread_pct']:.1%} (bid ${book['best_bid']:.3f} / ask ${book['best_ask']:.3f})")
             log(f"  Depth: ${book['bid_depth_usd']:.0f} bid / ${book['ask_depth_usd']:.0f} ask (top 5)")
+            if min(book["bid_depth_usd"], book["ask_depth_usd"]) < MIN_DEPTH_USD:
+                log(f"  ⏸️  Depth too low (< ${MIN_DEPTH_USD:.0f}) — skip")
+                if not quiet:
+                    print(f"📊 Summary: No trade (insufficient depth)")
+                skip_reasons.append("low depth")
+                _emit_skip_report()
+                return
             if book["spread_pct"] > MAX_SPREAD_PCT:
-                log(f"  ⏸️  Spread {book['spread_pct']:.1%} > 10% — illiquid, skip")
+                log(f"  ⏸️  Spread {book['spread_pct']:.1%} > {MAX_SPREAD_PCT:.1%} — illiquid, skip")
                 if not quiet:
                     print(f"📊 Summary: No trade (wide spread: {book['spread_pct']:.1%})")
                 skip_reasons.append("wide spread")
@@ -889,16 +1009,19 @@ def run_fast_market_strategy(dry_run=True, positions_only=False, show_config=Fal
             print(f"📊 Summary: No trade (momentum too weak: {momentum_pct:.3f}%)")
         return
 
-    # Calculate expected fair price based on momentum direction
-    # Simple model: strong momentum → higher probability of continuation
-    if direction == "up":
-        side = "yes"
-        divergence = 0.50 + ENTRY_THRESHOLD - market_yes_price
-        trade_rationale = f"{ASSET} up {momentum['momentum_pct']:+.3f}% but YES only ${market_yes_price:.3f}"
-    else:
-        side = "no"
-        divergence = market_yes_price - (0.50 - ENTRY_THRESHOLD)
-        trade_rationale = f"{ASSET} down {momentum['momentum_pct']:+.3f}% but YES still ${market_yes_price:.3f}"
+    model_yes_prob = estimate_model_probability(market_yes_price, momentum, ENTRY_THRESHOLD)
+    if model_yes_prob is None:
+        log("  ⏸️  Model confidence below entry threshold — skip")
+        if not quiet:
+            print("📊 Summary: No trade (model confidence too weak)")
+        skip_reasons.append("model confidence too weak")
+        _emit_skip_report()
+        return
+
+    side, raw_edge = calc_trade_edge(model_yes_prob, market_yes_price)
+    trade_rationale = (
+        f"model_yes={model_yes_prob:.3f} vs market_yes={market_yes_price:.3f}"
+    )
 
     # Volume confidence adjustment
     vol_note = ""
@@ -912,35 +1035,21 @@ def run_fast_market_strategy(dry_run=True, positions_only=False, show_config=Fal
     elif VOLUME_CONFIDENCE and momentum["volume_ratio"] > 2.0:
         vol_note = f" 📊 (high volume: {momentum['volume_ratio']:.1f}x avg)"
 
-    # Check divergence threshold
-    if divergence <= 0:
-        log(f"  ⏸️  Market already priced in: divergence {divergence:.3f} ≤ 0 — skip")
+    fee_per_share, effective_fee_rate = calculate_effective_fee_per_share(side, market_yes_price)
+    spread_cost = (pre_spread or 0) / 200.0
+    net_edge = raw_edge - fee_per_share - spread_cost - SLIPPAGE_BUFFER
+    log(f"  Model YES prob:   {model_yes_prob:.3f}")
+    log(f"  Raw edge:         {raw_edge:.3f}")
+    log(f"  Cost estimate:    fee {fee_per_share:.4f} + spread {spread_cost:.4f} + slippage {SLIPPAGE_BUFFER:.4f}")
+    log(f"  Net edge:         {net_edge:.3f} (threshold {EDGE_THRESHOLD:.3f})")
+
+    if net_edge < EDGE_THRESHOLD:
+        log("  ⏸️  Net edge below threshold after costs — skip")
         if not quiet:
-            print(f"📊 Summary: No trade (market already priced in)")
-        skip_reasons.append("market already priced in")
+            print("📊 Summary: No trade (insufficient net edge)")
+        skip_reasons.append("insufficient net edge")
         _emit_skip_report()
         return
-
-    # Fee-aware EV check: require enough divergence to cover fees
-    # EV = win_prob * payout_after_fees - (1 - win_prob) * cost
-    # At the buy price, win_prob ≈ buy_price (market-implied).
-    # We need our edge (divergence) to overcome the fee drag.
-    if fee_rate_bps > 0:
-        buy_price = market_yes_price if side == "yes" else (1 - market_yes_price)
-        # Polymarket crypto fee: fee = C × p × 0.25 × (p × (1-p))^2
-        # Effective rate = 0.25 × (p × (1-p))^2. Fee per share = buy_price × eff_rate.
-        effective_fee_rate = POLY_FEE_RATE * (buy_price * (1 - buy_price)) ** POLY_FEE_EXPONENT
-        fee_per_share = buy_price * effective_fee_rate  # absolute fee in price terms
-        # Divergence is in absolute price — compare to fee drag + buffer
-        min_divergence = fee_per_share * 2 + 0.02  # round-trip fee + buffer
-        log(f"  Fee:              ${fee_per_share:.4f}/share ({effective_fee_rate:.2%} effective, min divergence {min_divergence:.3f})")
-        if divergence < min_divergence:
-            log(f"  ⏸️  Divergence {divergence:.3f} < fee-adjusted minimum {min_divergence:.3f} — skip")
-            if not quiet:
-                print(f"📊 Summary: No trade (fees eat the edge)")
-            skip_reasons.append("fees eat the edge")
-            _emit_skip_report()
-            return
 
     # We have a signal!
     position_size = calculate_position_size(MAX_POSITION_USD, smart_sizing)
@@ -976,7 +1085,7 @@ def run_fast_market_strategy(dry_run=True, positions_only=False, show_config=Fal
             return
 
     log(f"  ✅ Signal: {side.upper()} — {trade_rationale}{vol_note}", force=True)
-    log(f"  Divergence: {divergence:.3f}", force=True)
+    log(f"  Net edge: {net_edge:.3f}", force=True)
 
     # Step 5: Get market ID (already have it from Simmer API, or import from Gamma)
     if best.get("market_id"):
@@ -990,10 +1099,16 @@ def run_fast_market_strategy(dry_run=True, positions_only=False, show_config=Fal
             return
         log(f"  ✅ Market ID: {market_id[:16]}...", force=True)
 
+    if not _is_market_still_tradeable(best):
+        log("  ⏸️  Market expired or no longer tradeable after import — skip", force=True)
+        if not quiet:
+            print("📊 Summary: No trade (event expired before execution)")
+        return
+
     execution_error = None
     tag = "SIMULATED" if dry_run else "LIVE"
     log(f"  Executing {side.upper()} trade for ${position_size:.2f} ({tag})...", force=True)
-    result = execute_trade(market_id, side, position_size)
+    result = execute_trade_with_retries(market_id, side, position_size, attempts=max(1, RETRY_ATTEMPTS))
 
     if result and result.get("success"):
         shares = result.get("shares_bought") or result.get("shares") or 0
@@ -1001,14 +1116,17 @@ def run_fast_market_strategy(dry_run=True, positions_only=False, show_config=Fal
         log(f"  ✅ {'[PAPER] ' if result.get('simulated') else ''}Bought {shares:.1f} {side.upper()} shares @ ${price:.3f}", force=True)
 
         # Update daily spend (skip for paper trades)
+        executed_amount = result.get("final_amount", position_size)
         if not result.get("simulated"):
-            daily_spend["spent"] += position_size
+            daily_spend["spent"] += executed_amount
             daily_spend["trades"] += 1
             _save_daily_spend(__file__, daily_spend)
+            event_log[event_id] = datetime.now(timezone.utc).isoformat()
+            _save_event_log(__file__, event_log)
 
         # Log to trade journal (skip for paper trades)
         if trade_id and JOURNAL_AVAILABLE and not result.get("simulated"):
-            confidence = min(0.9, 0.5 + divergence + (momentum_pct / 100))
+            confidence = min(0.9, 0.5 + max(net_edge, 0) + (momentum_pct / 100))
             log_trade(
                 trade_id=trade_id,
                 source=TRADE_SOURCE, skill_slug=SKILL_SLUG,

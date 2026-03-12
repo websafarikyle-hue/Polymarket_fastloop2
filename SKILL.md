@@ -51,7 +51,7 @@ When user asks to install or configure this skill:
 
 3. **Ask about settings** (or confirm defaults)
    - Asset: BTC, ETH, or SOL (default BTC)
-   - Entry threshold: Min divergence to trade (default 5¢)
+   - Entry threshold: Minimum model confidence gap vs market (default 0.05)
    - Max position: Amount per trade (default $5.00)
    - Window: 5m or 15m (default 5m)
 
@@ -124,7 +124,12 @@ python fastloop_trader.py --set min_momentum_pct=0.3 --set max_position=10
 
 | Setting | Default | Env Var | Description |
 |---------|---------|---------|-------------|
-| `entry_threshold` | 0.05 | `SIMMER_SPRINT_ENTRY` | Min price divergence from 50¢ to trigger |
+| `entry_threshold` | 0.05 | `SIMMER_SPRINT_ENTRY` | Minimum model confidence above market to consider a trade |
+| `edge_threshold` | 0.01 | `SIMMER_SPRINT_EDGE_THRESHOLD` | Minimum net edge after fee+spread+slippage |
+| `slippage_buffer` | 0.005 | `SIMMER_SPRINT_SLIPPAGE` | Extra cost buffer per share |
+| `max_spread_cents` | 10.0 | `SIMMER_SPRINT_MAX_SPREAD_CENTS` | Skip markets with spread above this |
+| `min_depth_usd` | 50.0 | `SIMMER_SPRINT_MIN_DEPTH` | Minimum top-of-book depth for liquidity |
+| `retry_attempts` | 2 | `SIMMER_SPRINT_RETRY_ATTEMPTS` | Retries with reduced size when trade fails |
 | `min_momentum_pct` | 0.5 | `SIMMER_SPRINT_MOMENTUM` | Min BTC % move to trigger |
 | `max_position` | 5.0 | `SIMMER_SPRINT_MAX_POSITION` | Max $ per trade |
 | `signal_source` | binance | `SIMMER_SPRINT_SIGNAL` | Price feed (binance, coingecko) |
@@ -165,13 +170,15 @@ Default signal (Binance momentum):
 
 1. Fetch last 5 one-minute candles from Binance (`BTCUSDT`)
 2. Calculate momentum: `(price_now - price_5min_ago) / price_5min_ago`
-3. Compare momentum direction to current Polymarket odds
-4. Trade when:
-   - Momentum ≥ `min_momentum_pct` (default 0.5%)
-   - Price diverges from 50¢ by ≥ `entry_threshold` (default 5¢)
-   - Volume ratio > 0.5x average (filters out thin moves)
+3. Convert momentum into a model-implied YES probability (`model_prob_yes`)
+4. Compute edge vs market (`raw_edge = |model_prob_yes - market_yes_price|`)
+5. Subtract execution costs (`fee + spread + slippage`) to get net edge
+6. Trade only when:
+   - Momentum ≥ `min_momentum_pct`
+   - Volume ratio > 0.5x average
+   - Net edge ≥ `edge_threshold`
 
-**Example:** BTC up 0.8% in last 5 min, but fast market YES price is only $0.52. The 3¢ divergence from the expected ~$0.55 → buy YES.
+**Example:** Market YES is 0.51, model YES is 0.60. Raw edge is 0.09; if costs are 0.03, net edge is 0.06 → trade YES.
 
 ### Remix It: Plug In Your Own Signal
 
@@ -196,7 +203,7 @@ To customize, edit `get_momentum()` in `fastloop_trader.py` or add your own sign
 
 ⚙️  Configuration:
   Asset:            BTC
-  Entry threshold:  0.05 (min divergence from 50¢)
+  Entry threshold:  0.05 (minimum model confidence)
   Min momentum:     0.5% (min price move)
   Max position:     $5.00
   Signal source:    binance
@@ -218,7 +225,7 @@ To customize, edit `get_momentum()` in `fastloop_trader.py` or add your own sign
   Volume ratio: 1.45x avg
 
 🧠 Analyzing...
-  ⏸️  Momentum 0.436% < minimum 0.500% — skip
+  Net edge:         0.013 (threshold 0.010)
 
 📊 Summary: No trade (momentum too weak: 0.436%)
 ```
